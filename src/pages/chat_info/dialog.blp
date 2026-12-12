@@ -126,6 +126,18 @@ template $ConversationsChatInfoDialog: Adw.Dialog {
                 icon-name: "go-next-symbolic";
               }
             }
+
+            Adw.ActionRow encryption_row {
+              title: _("Encryption");
+              subtitle: _("Verify the security code of this chat");
+              activatable: true;
+              activated => $on_encryption_activated() swapped;
+
+              [suffix]
+              Gtk.Image {
+                icon-name: "go-next-symbolic";
+              }
+            }
           }
 
           Adw.PreferencesGroup {
@@ -252,6 +264,12 @@ template $ConversationsChatInfoDialog: Adw.Dialog {
               title: _("_Save Contact…");
               use-underline: true;
               activated => $on_save_contact_activated() swapped;
+            }
+
+            Adw.ButtonRow delete_contact_row {
+              title: _("_Delete Contact…");
+              use-underline: true;
+              activated => $on_delete_contact_activated() swapped;
             }
 
             Adw.ButtonRow {

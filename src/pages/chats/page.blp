@@ -287,6 +287,38 @@ menu primary_menu {
     }
 
     item {
+      label: _("Mark All as _Read");
+      action: "chats.mark-all-read";
+    }
+
+    item {
+      label: _("_Archive All Chats");
+      action: "chats.archive-all";
+    }
+
+    submenu {
+      label: _("_Sort Chats");
+
+      item {
+        label: _("Newest First");
+        action: "chats.sort";
+        target: "newest";
+      }
+
+      item {
+        label: _("Oldest First");
+        action: "chats.sort";
+        target: "oldest";
+      }
+
+      item {
+        label: _("Alphabetical");
+        action: "chats.sort";
+        target: "alphabetical";
+      }
+    }
+
+    item {
       label: _("_Join Group by Link…");
       action: "chats.join-link";
     }

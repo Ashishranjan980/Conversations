@@ -108,6 +108,11 @@ template $ConversationsPreferencesDialog: Adw.PreferencesDialog {
         title: _("Map Previews");
         subtitle: _("Show a map for shared locations. Loads map pictures from OpenStreetMap");
       }
+
+      Adw.SwitchRow preview_links_row {
+        title: _("Link Previews");
+        subtitle: _("Attach a preview when you share a link. Shared with your other devices");
+      }
     }
 
     Adw.PreferencesGroup who_group {
@@ -166,6 +171,17 @@ template $ConversationsPreferencesDialog: Adw.PreferencesDialog {
     }
 
     Adw.PreferencesGroup {
+      Adw.ActionRow {
+        title: _("Kept Messages");
+        activatable: true;
+        activated => $on_kept_activated() swapped;
+
+        [suffix]
+        Gtk.Image {
+          icon-name: "go-next-symbolic";
+        }
+      }
+
       Adw.ActionRow {
         title: _("Blocked Contacts");
         activatable: true;

@@ -149,6 +149,66 @@ fn refill_reminders(reminders: &adw::PreferencesGroup) {
     }
 }
 
+pub fn kept(dialog: &PreferencesDialog) {
+    let page = adw::PreferencesPage::new();
+    let group = adw::PreferencesGroup::new();
+    group.set_description(Some(&gettext("Messages kept from disappearing chats.")));
+    page.add(&group);
+    refill_kept(&group);
+    let client = whatsapp();
+    client.send(whatsapp::backend::Command::LoadKept);
+    let handler = client.connect_closure(
+        "kept-changed",
+        false,
+        glib::closure_local!(
+            #[weak]
+            group,
+            move |_: WhatsApp| refill_kept(&group)
+        ),
+    );
+    let handler = std::cell::RefCell::new(Some(handler));
+    page.connect_destroy(move |_| {
+        if let Some(handler) = handler.borrow_mut().take() {
+            client.disconnect(handler);
+        }
+    });
+    subpage(dialog, &gettext("Kept Messages"), &page);
+}
+
+fn refill_kept(group: &adw::PreferencesGroup) {
+    clear(group);
+    let client = whatsapp();
+    let Some(items) = client.kept_messages() else {
+        let row = adw::ActionRow::new();
+        row.set_title(&gettext("Loading…"));
+        group.add(&row);
+        return;
+    };
+    if items.is_empty() {
+        let row = adw::ActionRow::new();
+        row.set_title(&gettext("No kept messages"));
+        row.add_css_class("dimmed");
+        group.add(&row);
+        return;
+    }
+    for message in items {
+        let row = adw::ActionRow::new();
+        row.set_title(&glib::markup_escape_text(&client.display_name(&message.chat)));
+        row.set_subtitle(&glib::markup_escape_text(&message.summary()));
+        let (chat, id) = (message.chat.clone(), message.id.clone());
+        row.set_activatable(true);
+        row.connect_activated(move |_| {
+            let client = ConversationsApplication::instance().whatsapp();
+            if let Some(window) = ConversationsApplication::instance().window() {
+                window.show_chat(&chat);
+                window.jump_to(&id);
+            }
+            client.keep(&chat, &id, false);
+        });
+        group.add(&row);
+    }
+}
+
 pub fn blocked(dialog: &PreferencesDialog) {
     let page = adw::PreferencesPage::new();
     let group = adw::PreferencesGroup::new();

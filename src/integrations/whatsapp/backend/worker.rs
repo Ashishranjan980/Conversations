@@ -1306,6 +1306,7 @@ pub async fn run(
     worker.backfill();
     worker.backfill_lottie_stickers();
     worker.backfill_audio_stickers();
+    worker.backfill_products();
     worker.backfill_media_albums();
     worker.backfill_video_notes();
     worker.default_channels_read_only();
@@ -1473,6 +1474,20 @@ impl Worker {
                 complete,
             } => {
                 self.link_previews_read(generation, complete);
+            }
+            RuntimeEvent::LinkPreviewsWritten { generation, disabled } => {
+                if generation == self.privacy_generation {
+                    if let Err(error) = self.archive.set_link_previews_disabled_at(disabled, crate::util::now()) {
+                        log::warn!("could not store the link preview setting: {error}");
+                    }
+                    self.emit(Event::LinkPreviewsDisabled(disabled));
+                } else {
+                    self.link_previews_disabled = disabled;
+                }
+            }
+            RuntimeEvent::LinkPreviewsWriteFailed { disabled } => {
+                self.link_previews_disabled = !disabled;
+                self.emit(Event::Error("Could not update the link preview setting".into()));
             }
             RuntimeEvent::PresenceSent {
                 generation,
@@ -1735,6 +1750,8 @@ enum RuntimeEvent {
     },
     FavoriteChatsRead { generation: u64, complete: bool },
     LinkPreviewsRead { generation: u64, complete: bool },
+    LinkPreviewsWritten { generation: u64, disabled: bool },
+    LinkPreviewsWriteFailed { disabled: bool },
     GhostPrivacyFetched {
         generation: u64,
         settings: Result<whatsapp_rust::wacore::iq::privacy::PrivacySettingsResponse, String>,
@@ -2370,6 +2387,63 @@ impl Worker {
         });
     }
 
+    fn ingest_keep(&mut self, chat: &str, keep: &wa::message::KeepInChatMessage, sender: &str, from_me: bool) {
+        use wa::KeepType;
+        let Some(key) = keep.key.as_option() else {
+            return;
+        };
+        let Some(id) = key.id.clone() else {
+            return;
+        };
+        let kept = !matches!(keep.keep_type, Some(KeepType::UndoKeepForAll));
+        let from_me = key.from_me.unwrap_or(from_me);
+        let _ = (sender, from_me);
+        if let Ok(true) = self.archive.set_kept(chat, &id, kept) {
+            self.emit(Event::KeptChanged {
+                chat: chat.to_owned(),
+                message: id,
+                kept,
+            });
+        }
+    }
+
+    fn keep_message(&mut self, chat: ChatId, id: String, keep: bool) {
+        let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
+            self.emit(Event::Error("Not connected to WhatsApp".to_owned()));
+            return;
+        };
+        let Ok(Some(target)) = self.archive.message(&chat, &id) else {
+            return;
+        };
+        let from_me = target.from_me;
+        let participant = (jid.is_group() && !from_me)
+            .then(|| target.sender.clone())
+            .and_then(|sender| Self::jid_of(&sender));
+        if let Ok(true) = self.archive.set_kept(&chat, &id, keep) {
+            self.emit(Event::KeptChanged {
+                chat: chat.clone(),
+                message: id.clone(),
+                kept: keep,
+            });
+        }
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            let target = whatsapp_rust::MessageId::new(&id).and_then(|message_id| {
+                whatsapp_rust::MessageRef::new(&jid, message_id, participant.as_ref(), from_me)
+            });
+            if let Err(error) = match target {
+                Ok(target) => client.keep_message(&target, keep).await.map(|_| ()),
+                Err(_) => Err(whatsapp_rust::SendError::NotLoggedIn),
+            } {
+                let _ = commands.send(Command::Sent {
+                    chat,
+                    id: String::new(),
+                    error: Some(format!("Could not keep the message: {error}")),
+                });
+            }
+        });
+    }
+
     fn star_update(&mut self, update: &wa_events::StarUpdate) {
         let chat = self.canonical(&update.chat_jid);
         let id = update.message_id.clone();
@@ -2948,6 +3022,37 @@ impl Worker {
         }
         if updated > 0 {
             log::info!("reclassified {updated} archived Lottie stickers");
+            self.emit_chats();
+        }
+    }
+
+    fn backfill_products(&mut self) {
+        const KEY: &str = "product_cards";
+        if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
+            return;
+        }
+        let Ok(rows) = self.archive.unsupported_with_raw() else {
+            return;
+        };
+        let mut updated = 0;
+        for (chat, id, raw) in rows {
+            let Ok(message) = wa::Message::decode_from_slice(&raw) else {
+                continue;
+            };
+            let base = unwrap_view_once_base(&message);
+            let Some(content) = product_content(base) else {
+                continue;
+            };
+            if matches!(self.archive.set_content(&chat, &id, &content, false), Ok(true)) {
+                if let Some(thumbnail) = thumbnail_of(base) {
+                    let _ = self.archive.set_thumbnail(&chat, &id, &thumbnail);
+                }
+                updated += 1;
+            }
+        }
+        let _ = self.archive.set_meta(KEY, "1");
+        if updated > 0 {
+            log::info!("reclassified {updated} archived product messages");
             self.emit_chats();
         }
     }
@@ -4087,6 +4192,34 @@ impl Worker {
 
     fn jid_of(id: &str) -> Option<Jid> {
         id.parse().ok()
+    }
+
+    fn set_link_previews_disabled(&mut self, disabled: bool) {
+        let Some(client) = self.client.clone() else {
+            self.emit(Event::Error("Not connected to WhatsApp".into()));
+            return;
+        };
+        self.link_previews_disabled = disabled;
+        self.link_previews_unknown = false;
+        let events = self.wa_sender.clone();
+        let waker = self.waker.clone();
+        let generation = self.privacy_generation;
+        tokio::spawn(async move {
+            match client.app_state_settings().set_link_previews_disabled(disabled).await {
+                Ok(()) => {
+                    let _ = events.send(RuntimeEvent::LinkPreviewsWritten {
+                        generation,
+                        disabled,
+                    });
+                    waker.wake();
+                }
+                Err(error) => {
+                    log::debug!("link preview setting not written: {error}");
+                    let _ = events.send(RuntimeEvent::LinkPreviewsWriteFailed { disabled });
+                    waker.wake();
+                }
+            }
+        });
     }
 
     fn set_account_privacy(&self, kind: PrivacyKind, choice: PrivacyChoice) {
@@ -6072,6 +6205,10 @@ impl Worker {
             );
             return;
         }
+        if let Some(keep) = base.keep_in_chat_message.as_option() {
+            self.ingest_keep(&chat, keep, sender.as_str(), from_me);
+            return;
+        }
         if self.update_live_location(&chat, &sender, base, info) {
             return;
         }
@@ -7882,6 +8019,77 @@ impl Worker {
         });
     }
 
+    fn emit_kept(&mut self) {
+        let Ok(ids) = self.archive.kept_ids() else {
+            return;
+        };
+        let mut items = Vec::new();
+        for (chat, id) in ids {
+            if let Ok(Some(mut message)) = self.archive.message(&chat, &id) {
+                self.polish(&mut message);
+                items.push(message);
+            }
+        }
+        items.sort_by_key(|message| std::cmp::Reverse(message.timestamp));
+        self.emit(Event::KeptList(items));
+    }
+
+    fn security_code(&mut self, chat: ChatId) {
+        let Some(client) = self.connected_client() else {
+            self.emit(Event::SecurityCodeReady {
+                chat,
+                code: Err("Connect to WhatsApp first".to_owned()),
+            });
+            return;
+        };
+        let canonical = self.canonical_str(&chat);
+        let Some(jid) = Self::jid_of(&canonical) else {
+            self.emit(Event::SecurityCodeReady {
+                chat,
+                code: Err("Not a contact".to_owned()),
+            });
+            return;
+        };
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            use whatsapp_rust::SecurityCodeVersion;
+            let code = match client.signal().security_code(&jid, SecurityCodeVersion::V3).await {
+                Ok(code) => code,
+                Err(error) => {
+                    let _ = commands.send(Command::SecurityCodeReady {
+                        chat,
+                        code: Err(error.to_string()),
+                    });
+                    return;
+                }
+            };
+            let code = code
+                .as_bytes()
+                .chunks(5)
+                .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = commands.send(Command::SecurityCodeReady { chat, code: Ok(code) });
+        });
+    }
+
+    fn delete_contact(&mut self, id: String) {
+        let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&id)) else {
+            self.emit(Event::Error("Not connected to WhatsApp".to_owned()));
+            return;
+        };
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            let error = client
+                .chat_actions()
+                .remove_contact(&jid)
+                .await
+                .err()
+                .map(|error| error.to_string());
+            let _ = commands.send(Command::ContactDeleted { id, error });
+        });
+    }
+
     async fn handle_command(&mut self, command: Command) {
         let destination = match &command {
             Command::SendText { chat, .. }
@@ -8010,6 +8218,7 @@ impl Worker {
             } => self.poll_voted(chat, message, choices, at, result),
             Command::PollDecoded { vote, choices } => self.poll_decoded(vote, choices),
             Command::RespondEvent { chat, message, answer } => self.respond_event(chat, message, answer),
+            Command::CancelEvent { chat, message } => self.cancel_event(chat, message),
             Command::CreateEvent { chat, name, description, start, end, place, call } => {
                 self.create_event(chat, name, description, start, end, place, call)
             }
@@ -8213,6 +8422,11 @@ impl Worker {
                 message,
                 starred,
             } => self.set_star(chat, message, starred),
+            Command::KeepMessage {
+                chat,
+                message,
+                keep,
+            } => self.keep_message(chat, message, keep),
             Command::Starred {
                 chat,
                 message,
@@ -8916,6 +9130,18 @@ impl Worker {
             } => {
                 self.save_contact(id, full_name, first_name, to_phone);
             }
+            Command::DeleteContact { id } => self.delete_contact(id),
+            Command::SecurityCode { chat } => self.security_code(chat),
+            Command::LoadKept => self.emit_kept(),
+            Command::SecurityCodeReady { chat, code } => self.emit(Event::SecurityCodeReady { chat, code }),
+            Command::ContactDeleted { id, error } => {
+                if error.is_none()
+                    && let Err(error) = self.archive.delete_contact(&id)
+                {
+                    log::warn!("could not delete the contact: {error}");
+                }
+                self.emit(Event::ContactDeleted { id, error });
+            }
             Command::ContactSaved {
                 generation,
                 id,
@@ -9139,6 +9365,7 @@ impl Worker {
                 }
             }
             Command::SetAccountPrivacy { kind, choice } => self.set_account_privacy(kind, choice),
+            Command::SetLinkPreviewsDisabled(disabled) => self.set_link_previews_disabled(disabled),
             Command::AccountPrivacySaved { kind } => {
                 self.emit(Event::AccountPrivacySaved { kind });
             }
@@ -11521,6 +11748,14 @@ impl Worker {
         }
         if before.is_none() {
             self.emit_pins(&chat);
+            if let Ok(kept) = self.archive.kept_ids() {
+                let ids = kept
+                    .into_iter()
+                    .filter(|(kept_chat, _)| kept_chat == &chat)
+                    .map(|(_, id)| id)
+                    .collect();
+                self.emit(Event::Kept { chat: chat.clone(), ids });
+            }
         }
         if before.is_none() && ChatKind::from_id(&chat) == ChatKind::Group {
             self.request_group_info(&chat, false);
@@ -14735,6 +14970,15 @@ fn thumbnail_of(base: &wa::Message) -> Option<Vec<u8>> {
         live.jpeg_thumbnail.clone()
     } else if let Some(text) = base.extended_text_message.as_option() {
         text.jpeg_thumbnail.clone()
+    } else if let Some(product) = base.product_message.as_option() {
+        product
+            .product
+            .as_option()
+            .and_then(|product| product.product_image.as_option())
+            .or_else(|| product.catalog.as_option().and_then(|catalog| catalog.catalog_image.as_option()))
+            .and_then(|image| image.jpeg_thumbnail.clone())
+    } else if let Some(order) = base.order_message.as_option() {
+        order.thumbnail.clone()
     } else {
         interactive::image(base).and_then(|image| image.jpeg_thumbnail.clone())
     };
@@ -15098,6 +15342,47 @@ fn classify(message: &wa::Message) -> Option<Content> {
     classify_with_options(message, false)
 }
 
+fn money(amount1000: Option<i64>, currency: Option<&str>) -> Option<String> {
+    let amount = amount1000? as f64 / 1000.0;
+    let currency = currency.filter(|code| !code.is_empty()).unwrap_or("");
+    Some(format!("{currency} {amount:.2}").trim().to_owned())
+}
+
+fn product_content(base: &wa::Message) -> Option<Content> {
+    let filled = |text: &Option<String>| text.clone().filter(|text| !text.trim().is_empty());
+    if let Some(message) = base.product_message.as_option() {
+        let product = message.product.as_option();
+        let catalog = message.catalog.as_option();
+        let title = product
+            .and_then(|product| filled(&product.title))
+            .or_else(|| catalog.and_then(|catalog| filled(&catalog.title)))
+            .unwrap_or_else(|| "Product".to_owned());
+        let price = product.and_then(|product| {
+            let amount = product.sale_price_amount1000.or(product.price_amount1000);
+            money(amount, product.currency_code.as_deref())
+        });
+        return Some(Content::Product {
+            title,
+            description: product
+                .and_then(|product| filled(&product.description))
+                .or_else(|| catalog.and_then(|catalog| filled(&catalog.description))),
+            price,
+            url: product.and_then(|product| filled(&product.url)),
+            body: filled(&message.body),
+            items: None,
+        });
+    }
+    let order = base.order_message.as_option()?;
+    Some(Content::Product {
+        title: filled(&order.order_title).unwrap_or_else(|| "Order".to_owned()),
+        description: filled(&order.message),
+        price: money(order.total_amount1000, order.total_currency_code.as_deref()),
+        url: None,
+        body: None,
+        items: order.item_count.and_then(|count| u32::try_from(count).ok()),
+    })
+}
+
 fn classify_base(base: &wa::Message) -> Option<Content> {
     if let Some(inner) = bot_replies::invoked(base) {
         return classify_base(inner);
@@ -15329,8 +15614,8 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
     if let Some(content) = commerce::classify(base) {
         return Some(content);
     }
-    if base.product_message.is_set() || base.order_message.is_set() {
-        return unsupported("product");
+    if let Some(content) = product_content(base) {
+        return Some(content);
     }
     if base.send_payment_message.is_set()
         || base.request_payment_message.is_set()
@@ -31496,6 +31781,8 @@ mod ghost_mode_tests {
                     .unwrap()
                     .unwrap()
                 {
+                    RuntimeEvent::LinkPreviewsWritten { .. }
+                    | RuntimeEvent::LinkPreviewsWriteFailed { .. } => continue,
                     RuntimeEvent::PresenceSent {
                         generation, online, ..
                     } => return (generation, online),

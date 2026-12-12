@@ -160,6 +160,27 @@ fn default_status_video_segment_secs() -> u32 {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ChatSort {
+    #[default]
+    Newest,
+    Oldest,
+    Alphabetical,
+}
+
+impl ChatSort {
+    pub const ALL: [Self; 3] = [Self::Newest, Self::Oldest, Self::Alphabetical];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Newest => "Newest first",
+            Self::Oldest => "Oldest first",
+            Self::Alphabetical => "Alphabetical",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VideoSendMode {
     #[default]
     AutoSmart,
@@ -749,6 +770,7 @@ pub struct ExtrasSettings {
     pub send_images_hd: bool,
 
     pub classic_chat_tabs: bool,
+    pub chat_sort: ChatSort,
     pub unlimited_local_pins: bool,
     pub local_pinned_chats: Vec<ChatId>,
     pub notify_online_contacts: Vec<ChatId>,
@@ -828,6 +850,7 @@ impl Default for ExtrasSettings {
             cycle_all_voice_speeds: true,
             send_images_hd: true,
             classic_chat_tabs: false,
+            chat_sort: ChatSort::Newest,
             unlimited_local_pins: true,
             local_pinned_chats: Vec::new(),
             notify_online_contacts: Vec::new(),

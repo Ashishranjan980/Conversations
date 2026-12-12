@@ -211,6 +211,10 @@ pub enum Command {
         message: String,
         answer: crate::model::EventAnswer,
     },
+    CancelEvent {
+        chat: ChatId,
+        message: String,
+    },
     PollDecoded {
         vote: crate::archive::PollVote,
         choices: Option<Vec<usize>>,
@@ -373,6 +377,11 @@ pub enum Command {
         chat: ChatId,
         message: String,
         starred: bool,
+    },
+    KeepMessage {
+        chat: ChatId,
+        message: String,
+        keep: bool,
     },
     LoadStarred,
     Starred {
@@ -751,6 +760,21 @@ pub enum Command {
         first_name: Option<String>,
         error: Option<String>,
     },
+    DeleteContact {
+        id: String,
+    },
+    SecurityCode {
+        chat: ChatId,
+    },
+    LoadKept,
+    ContactDeleted {
+        id: String,
+        error: Option<String>,
+    },
+    SecurityCodeReady {
+        chat: ChatId,
+        code: Result<String, String>,
+    },
     NewContact {
         request: u64,
         phone: String,
@@ -969,6 +993,7 @@ pub enum Command {
     AccountPrivacyFailed {
         kind: crate::privacy::PrivacyKind,
     },
+    SetLinkPreviewsDisabled(bool),
     ChannelMutes(Vec<(String, bool)>),
     ChannelGone(ChatId),
     ChannelLearned {
@@ -1199,6 +1224,16 @@ pub enum Event {
         starred: bool,
         local: bool,
     },
+    KeptChanged {
+        chat: ChatId,
+        message: String,
+        kept: bool,
+    },
+    Kept {
+        chat: ChatId,
+        ids: Vec<String>,
+    },
+    KeptList(Vec<Message>),
     StarredList(Vec<crate::archive::Starred>),
     ChatHits {
         chat: ChatId,
@@ -1268,6 +1303,14 @@ pub enum Event {
         message: Box<Message>,
     },
     Contacts(Vec<Contact>),
+    ContactDeleted {
+        id: String,
+        error: Option<String>,
+    },
+    SecurityCodeReady {
+        chat: ChatId,
+        code: Result<String, String>,
+    },
     MemberLabels(Vec<(ChatId, String, String)>),
     IdAliases(Vec<(String, String)>),
     SearchHits {

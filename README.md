@@ -9,8 +9,10 @@ Conversations is an unofficial WhatsApp client for GNOME, with a libadwaita UI. 
 - A libadwaita UI that works on desktops, tablets and phones
 - Link with a QR code or a pairing code
 - Replies, reactions, edits and deleting messages
-- Photos, videos, voice messages and files
-- Groups, pinned, archived and muted chats
+- Bold, italic, strikethrough, monospace and spoiler formatting
+- Photos, videos, voice messages and files, including view once
+- Groups, communities, pinned, archived and muted chats
+- Polls and quizzes, events, locations and contacts
 - Search through all of your messages
 - Notifications, even while the window is closed
 

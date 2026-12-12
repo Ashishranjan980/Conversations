@@ -375,16 +375,28 @@ impl Worker {
                     .pn()
                     .ok_or("Not connected to WhatsApp")?
                     .to_non_ad_string();
-                let created = client
-                    .polls()
-                    .create(
-                        jid,
-                        &draft.question,
-                        &draft.options,
-                        draft.selectable() as u32,
-                    )
-                    .await
-                    .map_err(|_| "Could not send the poll. Please try again.")?;
+                let created = if draft.quiz {
+                    client
+                        .polls()
+                        .create_quiz(
+                            jid,
+                            &draft.question,
+                            &draft.options,
+                            draft.correct.unwrap_or(0).min(draft.options.len().saturating_sub(1)),
+                        )
+                        .await
+                } else {
+                    client
+                        .polls()
+                        .create(
+                            jid,
+                            &draft.question,
+                            &draft.options,
+                            draft.selectable() as u32,
+                        )
+                        .await
+                }
+                .map_err(|_| "Could not send the poll. Please try again.")?;
                 Ok(super::super::CreatedPoll {
                     id: created.send_result().message_id.to_string(),
                     secret: created.secret().as_bytes().to_vec(),
@@ -847,6 +859,54 @@ impl Worker {
                 .await
             {
                 let _ = events.send(Event::Error(format!("Could not answer the event: {error}")));
+                waker.wake();
+            }
+        });
+    }
+
+    pub(super) fn cancel_event(&mut self, chat: ChatId, message: String) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(chat_jid) = Self::jid_of(&chat) else {
+            return;
+        };
+        let Ok(Some(existing)) = self.archive.message(&chat, &message) else {
+            return;
+        };
+        let crate::model::Content::Event { name, description, start, end, place, join_link, canceled, call, responses } = existing.content else {
+            return;
+        };
+        if canceled {
+            return;
+        }
+        let content = crate::model::Content::Event {
+            name: name.clone(),
+            description,
+            start,
+            end,
+            place,
+            join_link,
+            canceled: true,
+            call,
+            responses,
+        };
+        if let Ok(true) = self.archive.set_content(&chat, &message, &content, false) {
+            self.emit_message(&chat, &message);
+            self.emit_chat(&chat);
+        }
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            let mut invite = wa::message::EventInviteMessage::default();
+            invite.event_id = Some(message);
+            invite.event_title = Some(name);
+            invite.start_time = start;
+            invite.is_canceled = Some(true);
+            let mut reply = wa::Message::default();
+            reply.event_invite_message = MessageField::some(invite);
+            if let Err(error) = client.send_message(chat_jid, reply).await {
+                let _ = events.send(Event::Error(format!("Could not cancel the event: {error}")));
                 waker.wake();
             }
         });

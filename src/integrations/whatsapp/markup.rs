@@ -14,6 +14,7 @@ pub struct Span {
     pub link: Option<String>,
     pub mention: bool,
     pub quote: bool,
+    pub spoiler: bool,
 }
 
 pub fn spans(text: &str, mentions: &[Mention]) -> Vec<Span> {
@@ -143,6 +144,20 @@ fn inline(line: &str) -> Vec<Span> {
             i = close + 3;
             continue;
         }
+        if c == '|'
+            && chars.get(i + 1) == Some(&'|')
+            && let Some(close) = (i + 2..chars.len().saturating_sub(1)).find(|&at| chars[at] == '|' && chars[at + 1] == '|')
+            && close > i + 2
+        {
+            flush(&mut run, &mut spans, flags);
+            let inner: String = chars[i + 2..close].iter().collect();
+            for mut span in inline(&inner) {
+                span.spoiler = true;
+                spans.push(span);
+            }
+            i = close + 2;
+            continue;
+        }
         if c == '`'
             && let Some(close) = chars[i + 1..].iter().position(|c| *c == '`')
         {
@@ -232,6 +247,7 @@ fn link_and_mention(span: Span, mentions: &[Mention]) -> Vec<Span> {
                         italic: span.italic,
                         strike: span.strike,
                         quote: span.quote,
+                        spoiler: span.spoiler,
                         ..Default::default()
                     });
                     plain_start = end;
@@ -272,6 +288,7 @@ fn link_and_mention(span: Span, mentions: &[Mention]) -> Vec<Span> {
                     italic: span.italic,
                     strike: span.strike,
                     quote: span.quote,
+                    spoiler: span.spoiler,
                     ..Default::default()
                 });
                 plain_start = end;
@@ -583,6 +600,25 @@ mod tests {
             .into_iter()
             .map(|span| (span.text, span.bold, span.italic, span.strike, span.mono))
             .collect()
+    }
+
+    #[test]
+    fn spoilers_pair_up_and_hold_inline_markers() {
+        let spans = spans("a ||secret *hidden*|| b", &[]);
+        let secret: Vec<&Span> = spans.iter().filter(|span| span.spoiler).collect();
+        assert_eq!(secret.len(), 2);
+        assert_eq!(secret[0].text, "secret ");
+        assert_eq!(secret[1].text, "hidden");
+        assert!(secret[1].bold);
+        assert_eq!(spans.last().map(|span| span.text.as_str()), Some(" b"));
+        assert!(!spans.last().is_some_and(|span| span.spoiler));
+    }
+
+    #[test]
+    fn an_unpaired_spoiler_marker_stays_literal() {
+        let spans = spans("one || two", &[]);
+        assert!(spans.iter().all(|span| !span.spoiler));
+        assert_eq!(spans.iter().map(|span| span.text.as_str()).collect::<String>(), "one || two");
     }
 
     #[test]

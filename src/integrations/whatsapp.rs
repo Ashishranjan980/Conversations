@@ -76,6 +76,9 @@ mod imp {
         pub blocked: RefCell<Option<HashSet<String>>>,
         pub join_requests: RefCell<HashMap<String, Vec<whatsapp::model::GroupJoinRequest>>>,
         pub stars: RefCell<HashSet<(String, String)>>,
+        pub kept: RefCell<HashSet<(String, String)>>,
+        pub security_codes: RefCell<HashMap<String, Result<String, String>>>,
+        pub kept_list: RefCell<Option<Vec<Message>>>,
         pub pins: RefCell<HashMap<String, Vec<whatsapp::archive::Pinned>>>,
         pub starred: RefCell<Vec<whatsapp::archive::Starred>>,
         pub receipts: RefCell<Option<whatsapp::model::MessageReceipts>>,
@@ -157,6 +160,9 @@ mod imp {
                 blocked: RefCell::default(),
                 join_requests: RefCell::default(),
                 stars: RefCell::default(),
+                kept: RefCell::default(),
+                security_codes: RefCell::default(),
+                kept_list: RefCell::default(),
                 pins: RefCell::default(),
                 starred: RefCell::default(),
                 receipts: RefCell::default(),
@@ -239,11 +245,15 @@ mod imp {
                         ])
                         .build(),
                     Signal::builder("blocklist-changed").build(),
+                    Signal::builder("contacts-changed").build(),
+                    Signal::builder("security-code").build(),
+                    Signal::builder("kept-changed").build(),
                     Signal::builder("pins-changed").param_types([String::static_type()]).build(),
                     Signal::builder("starred-changed").build(),
                     Signal::builder("receipts-changed").build(),
                     Signal::builder("chat-hits").param_types([String::static_type()]).build(),
                     Signal::builder("link-preview").param_types([String::static_type()]).build(),
+                    Signal::builder("link-previews-disabled").build(),
                     Signal::builder("stickers-changed").build(),
                     Signal::builder("labels-changed").build(),
                     Signal::builder("account-changed").build(),
@@ -889,8 +899,48 @@ impl WhatsApp {
         self.imp().stars.borrow().contains(&(chat.to_owned(), id.to_owned()))
     }
 
+    pub fn cancel_event(&self, chat: &str, id: &str) {
+        self.send(Command::CancelEvent { chat: chat.to_owned(), message: id.to_owned() });
+    }
+
     pub fn set_starred(&self, chat: &str, id: &str, starred: bool) {
         self.send(Command::SetStar { chat: chat.to_owned(), message: id.to_owned(), starred });
+    }
+
+    pub fn kept_messages(&self) -> Option<Vec<whatsapp::model::Message>> {
+        self.imp().kept_list.borrow().clone()
+    }
+
+    pub fn security_code(&self, chat: &str) -> Option<Result<String, String>> {
+        self.imp().security_codes.borrow().get(chat).cloned()
+    }
+
+    pub fn request_security_code(&self, chat: &str) {
+        self.send(Command::SecurityCode { chat: chat.to_owned() });
+    }
+
+    pub fn delete_contact(&self, id: &str) {
+        self.send(Command::DeleteContact { id: id.to_owned() });
+    }
+
+    pub fn chat_sort(&self) -> whatsapp::extras::ChatSort {
+        self.imp().extras.settings().chat_sort
+    }
+
+    pub fn link_previews_disabled(&self) -> bool {
+        self.imp().link_previews_disabled.get()
+    }
+
+    pub fn set_link_previews_disabled(&self, disabled: bool) {
+        self.send(Command::SetLinkPreviewsDisabled(disabled));
+    }
+
+    pub fn is_kept(&self, chat: &str, id: &str) -> bool {
+        self.imp().kept.borrow().contains(&(chat.to_owned(), id.to_owned()))
+    }
+
+    pub fn keep(&self, chat: &str, id: &str, keep: bool) {
+        self.send(Command::KeepMessage { chat: chat.to_owned(), message: id.to_owned(), keep });
     }
 
     pub fn starred(&self) -> Vec<whatsapp::archive::Starred> {
@@ -1537,7 +1587,20 @@ impl WhatsApp {
                 self.imp().link_previews.borrow_mut().insert(url.clone(), preview);
                 self.emit_by_name::<()>("link-preview", &[&url]);
             }
-            Event::LinkPreviewsDisabled(disabled) => self.imp().link_previews_disabled.set(disabled),
+            Event::SecurityCodeReady { chat, code } => {
+                self.imp().security_codes.borrow_mut().insert(chat, code);
+                self.emit_by_name::<()>("security-code", &[]);
+            }
+            Event::ContactDeleted { id, error } => {
+                if error.is_none() {
+                    self.imp().contacts.borrow_mut().remove(&id);
+                }
+                self.emit_by_name::<()>("contacts-changed", &[]);
+            }
+            Event::LinkPreviewsDisabled(disabled) => {
+                self.imp().link_previews_disabled.set(disabled);
+                self.emit_by_name::<()>("link-previews-disabled", &[]);
+            }
             Event::Stars { chat, ids } => {
                 {
                     let mut stars = self.imp().stars.borrow_mut();
@@ -1556,6 +1619,33 @@ impl WhatsApp {
                     self.imp().stars.borrow_mut().insert(key);
                 } else {
                     self.imp().stars.borrow_mut().remove(&key);
+                }
+                if let Some(object) = self.message(&chat, &message) {
+                    object.update(|_| {});
+                }
+            }
+            Event::KeptList(items) => {
+                self.imp().kept_list.replace(Some(items));
+                self.emit_by_name::<()>("kept-changed", &[]);
+            }
+            Event::Kept { chat, ids } => {
+                {
+                    let mut all = self.imp().kept.borrow_mut();
+                    all.retain(|(kept_chat, _)| kept_chat != &chat);
+                    all.extend(ids.iter().map(|id| (chat.clone(), id.clone())));
+                }
+                for id in ids {
+                    if let Some(object) = self.message(&chat, &id) {
+                        object.update(|_| {});
+                    }
+                }
+            }
+            Event::KeptChanged { chat, message, kept } => {
+                let key = (chat.clone(), message.clone());
+                if kept {
+                    self.imp().kept.borrow_mut().insert(key);
+                } else {
+                    self.imp().kept.borrow_mut().remove(&key);
                 }
                 if let Some(object) = self.message(&chat, &message) {
                     object.update(|_| {});

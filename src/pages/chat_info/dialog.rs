@@ -73,6 +73,10 @@ mod imp {
         #[template_child]
         pub save_contact_row: TemplateChild<adw::ButtonRow>,
         #[template_child]
+        pub delete_contact_row: TemplateChild<adw::ButtonRow>,
+        #[template_child]
+        pub encryption_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
         pub leave_row: TemplateChild<adw::ButtonRow>,
         pub chat: RefCell<Option<ChatObject>>,
         pub handlers: RefCell<Vec<glib::SignalHandlerId>>,
@@ -240,6 +244,68 @@ mod imp {
         #[template_callback]
         fn on_requests_activated(&self) {
             crate::pages::chat_info::admin::join_requests(&self.obj());
+        }
+
+        #[template_callback]
+        fn on_encryption_activated(&self) {
+            let obj = self.obj();
+            let client = ConversationsApplication::instance().whatsapp();
+            let id = obj.id();
+            let dialog = adw::AlertDialog::new(Some(&gettext("Security Code")), None);
+            let label = gtk::Label::new(Some(&gettext("Loading…")));
+            label.add_css_class("monospace");
+            label.add_css_class("title-4");
+            label.set_wrap(true);
+            label.set_justify(gtk::Justification::Center);
+            label.set_margin_top(12);
+            label.set_margin_bottom(12);
+            dialog.set_extra_child(Some(&label));
+            if let Some(code) = client.security_code(&id) {
+                label.set_label(&code.clone().unwrap_or_else(|error| error));
+            } else {
+                client.request_security_code(&id);
+            }
+            let chat = id.clone();
+            let handler = client.connect_closure(
+                "security-code",
+                false,
+                glib::closure_local!(
+                    #[weak]
+                    label,
+                    move |client: WhatsApp| {
+                        if let Some(code) = client.security_code(&chat) {
+                            label.set_label(&code.unwrap_or_else(|error| error));
+                        }
+                    }
+                ),
+            );
+            let handler = std::cell::Cell::new(Some(handler));
+            dialog.connect_closed(move |_| {
+                if let Some(handler) = handler.take() {
+                    ConversationsApplication::instance().whatsapp().disconnect(handler);
+                }
+            });
+            dialog.add_response("close", &gettext("_Close"));
+            dialog.set_default_response(Some("close"));
+            dialog.set_close_response("close");
+            dialog.present(Some(&*obj));
+        }
+
+        #[template_callback]
+        fn on_delete_contact_activated(&self) {
+            let obj = self.obj();
+            let dialog = adw::AlertDialog::new(
+                Some(&gettext("Delete Contact")),
+                Some(&gettext("The contact stays in chats, but the name is forgotten")),
+            );
+            dialog.add_responses(&[("cancel", &gettext("_Cancel")), ("delete", &gettext("_Delete"))]);
+            dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+            dialog.set_close_response("cancel");
+            let id = obj.id();
+            dialog.connect_response(Some("delete"), move |_, _| {
+                ConversationsApplication::instance().whatsapp().delete_contact(&id);
+            });
+            dialog.present(Some(&*obj));
         }
 
         #[template_callback]
@@ -434,6 +500,15 @@ impl ChatInfoDialog {
                 move |_: WhatsApp| dialog.update()
             ),
         ));
+        handlers.push(client.connect_closure(
+            "contacts-changed",
+            false,
+            glib::closure_local!(
+                #[weak]
+                dialog,
+                move |_: WhatsApp| dialog.update()
+            ),
+        ));
         imp.handlers.replace(handlers);
 
         client.list_shared(&id);
@@ -498,7 +573,7 @@ impl ChatInfoDialog {
         let description = data.group_description.clone().filter(|text| !text.trim().is_empty());
         imp.description_label.set_visible(description.is_some());
         imp.description_label
-            .set_label(&summary::pango_markup(&description.unwrap_or_default(), &[]));
+            .set_label(&summary::pango_markup(&description.unwrap_or_default(), &[], true));
 
         let own = client.is_me(&id);
         let calls = !data.left && !data.is_channel() && !own && !client.extras().settings().hide_call_buttons;
@@ -569,7 +644,10 @@ impl ChatInfoDialog {
         imp.report_row.set_visible(!data.is_channel() && !own);
         let unsaved = !group && !data.is_channel() && whatsapp::model::phone_of(&id).is_some_and(|phone| data.name.is_empty() || data.name.chars().filter(char::is_ascii_digit).count() >= phone.len().saturating_sub(2));
         imp.save_contact_row.set_visible(unsaved && !own);
+        let saved = !group && !data.is_channel() && !own && client.contacts().iter().any(|(contact, _)| *contact == id);
+        imp.delete_contact_row.set_visible(saved);
         imp.privacy_row.set_visible(!own && !data.is_channel());
+        imp.encryption_row.set_visible(!group && !data.is_channel() && !own);
         let blocked = client.is_blocked(&id).unwrap_or(false);
         imp.block_row.set_title(&if blocked { gettext("_Unblock") } else { gettext("_Block…") });
         if group {

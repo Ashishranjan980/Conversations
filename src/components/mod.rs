@@ -1,4 +1,5 @@
 pub mod attachments;
+pub mod body_label;
 mod call_dialog;
 mod chat_picker;
 mod chat_row;

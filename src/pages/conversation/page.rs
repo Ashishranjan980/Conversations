@@ -192,6 +192,8 @@ mod imp {
             self.text_view.grab_focus();
         }
 
+
+
         #[template_callback]
         fn on_send_clicked(&self) {
             self.obj().send();
@@ -623,6 +625,13 @@ fn install_actions(klass: &mut <imp::ConversationPage as ObjectSubclass>::Class)
             client.set_starred(&chat, &id, !starred);
         }
     });
+    klass.install_action("conversation.keep", string, |page, _, value| {
+        if let (Some(chat), Some(id)) = (page.chat(), value.and_then(|value| value.get::<String>())) {
+            let client = page.whatsapp();
+            let kept = client.is_kept(&chat, &id);
+            client.keep(&chat, &id, !kept);
+        }
+    });
     klass.install_action("conversation.pin", string, |page, _, value| {
         if let (Some(chat), Some(id)) = (page.chat(), value.and_then(|value| value.get::<String>())) {
             let client = page.whatsapp();
@@ -641,6 +650,11 @@ fn install_actions(klass: &mut <imp::ConversationPage as ObjectSubclass>::Class)
         glib::Propagation::Stop
     });
     klass.install_action("conversation.poll", None, |page, _, _| page.new_poll());
+    klass.install_action("format.bold", None, |page, _, _| page.wrap_selection("*", "*"));
+    klass.install_action("format.italic", None, |page, _, _| page.wrap_selection("_", "_"));
+    klass.install_action("format.strike", None, |page, _, _| page.wrap_selection("~", "~"));
+    klass.install_action("format.mono", None, |page, _, _| page.wrap_selection("```", "```"));
+    klass.install_action("format.spoiler", None, |page, _, _| page.wrap_selection("||", "||"));
     klass.install_action("conversation.location", None, |page, _, _| page.send_location());
     klass.install_action("conversation.event", None, |page, _, _| {
         if let Some(chat) = page.chat() {
@@ -1662,6 +1676,27 @@ impl ConversationPage {
         );
     }
 
+    pub fn wrap_selection(&self, before: &str, after: &str) {
+        let buffer = self.imp().text_view.buffer();
+        if let Some((mut start, mut end)) = buffer.selection_bounds() {
+            let text = buffer.text(&start, &end, false).to_string();
+            if text.starts_with(before) && text.ends_with(after) && text.chars().count() >= before.chars().count() + after.chars().count() {
+                let inner: String = text.chars().skip(before.chars().count()).take(text.chars().count() - before.chars().count() - after.chars().count()).collect();
+                buffer.delete(&mut start, &mut end);
+                buffer.insert(&mut start, &inner);
+            } else {
+                buffer.insert(&mut end, after);
+                buffer.insert(&mut start, before);
+            }
+        } else {
+            buffer.insert_at_cursor(&format!("{before}{after}"));
+            let cursor = buffer.iter_at_mark(&buffer.get_insert());
+            let offset = cursor.offset() - after.chars().count() as i32;
+            buffer.place_cursor(&buffer.iter_at_offset(offset));
+        }
+        self.imp().text_view.grab_focus();
+    }
+
     fn text(&self) -> String {
         let buffer = self.imp().text_view.buffer();
         buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string()
@@ -2252,6 +2287,47 @@ impl ConversationPage {
         let multiple = adw::SwitchRow::new();
         multiple.set_title(&gettext("Allow Multiple Answers"));
         multiple_list.append(&multiple);
+        let quiz = adw::SwitchRow::new();
+        quiz.set_title(&gettext("Make This a Quiz"));
+        quiz.set_subtitle(&gettext("Mark one answer as correct and reveal it after voting"));
+        multiple_list.append(&quiz);
+        let correct = adw::ComboRow::new();
+        correct.set_title(&gettext("Correct Answer"));
+        correct.set_visible(false);
+        multiple_list.append(&correct);
+        let refresh_correct = std::rc::Rc::new(glib::clone!(
+            #[weak]
+            correct,
+            #[strong]
+            rows,
+            move || {
+                let labels: Vec<String> = rows
+                    .borrow()
+                    .iter()
+                    .map(|row| row.text().trim().to_owned())
+                    .filter(|text| !text.is_empty())
+                    .collect();
+                let selected = correct.selected().min(labels.len().saturating_sub(1) as u32);
+                correct.set_model(Some(&gtk::StringList::new(&labels.iter().map(String::as_str).collect::<Vec<_>>())));
+                correct.set_selected(selected);
+            }
+        ));
+        quiz.connect_active_notify(glib::clone!(
+            #[weak]
+            multiple,
+            #[weak]
+            correct,
+            #[strong]
+            refresh_correct,
+            move |quiz| {
+                let on = quiz.is_active();
+                multiple.set_sensitive(!on);
+                correct.set_visible(on);
+                if on {
+                    refresh_correct();
+                }
+            }
+        ));
         box_.append(&multiple_list);
         dialog.set_extra_child(Some(&box_));
         dialog.add_responses(&[("cancel", &gettext("_Cancel")), ("send", &gettext("_Send"))]);
@@ -2263,15 +2339,20 @@ impl ConversationPage {
                 #[weak(rename_to = page)]
                 self,
                 move |_, _| {
+                    let options: Vec<String> = rows
+                        .borrow()
+                        .iter()
+                        .map(|row| row.text().to_string())
+                        .filter(|text| !text.trim().is_empty())
+                        .collect();
+                    let quiz_on = quiz.is_active();
+                    let chosen = quiz_on.then_some(correct.selected() as usize);
                     let draft = whatsapp::model::PollDraft {
                         question: question.text().to_string(),
-                        options: rows
-                            .borrow()
-                            .iter()
-                            .map(|row| row.text().to_string())
-                            .filter(|text| !text.trim().is_empty())
-                            .collect(),
-                        multiple: multiple.is_active(),
+                        options,
+                        multiple: multiple.is_active() && !quiz_on,
+                        quiz: quiz_on,
+                        correct: chosen,
                     };
                     match draft.validated() {
                         Ok(draft) => page.whatsapp().send(Command::CreatePoll { chat: chat.clone(), draft }),

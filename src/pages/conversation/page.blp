@@ -350,6 +350,13 @@ template $ConversationsConversationPage: Adw.Bin {
                 };
               }
 
+              Gtk.MenuButton {
+                valign: end;
+                icon-name: "format-text-bold-symbolic";
+                tooltip-text: _("Formatting");
+                menu-model: format_menu;
+              }
+
               $ConversationsCustomEntry {
                 hexpand: true;
 
@@ -526,6 +533,35 @@ template $ConversationsConversationPage: Adw.Bin {
       }
     };
   };
+}
+
+menu format_menu {
+  section {
+    item {
+      label: _("_Bold");
+      action: "format.bold";
+    }
+
+    item {
+      label: _("_Italic");
+      action: "format.italic";
+    }
+
+    item {
+      label: _("_Strikethrough");
+      action: "format.strike";
+    }
+
+    item {
+      label: _("M_onospace");
+      action: "format.mono";
+    }
+
+    item {
+      label: _("S_poiler");
+      action: "format.spoiler";
+    }
+  }
 }
 
 menu attach_menu {

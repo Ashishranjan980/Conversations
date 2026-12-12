@@ -124,6 +124,7 @@ pub fn copy_text(message: &Message) -> String {
         Content::Document { caption, file_name, .. } => filled(caption).unwrap_or_else(|| file_name.clone()),
         Content::StickerPack { caption, name, .. } => filled(caption).unwrap_or_else(|| name.clone()),
         Content::GroupInvite { caption, name, .. } => filled(caption).unwrap_or_else(|| name.clone()),
+        Content::Product { title, price, .. } => [Some(title.clone()), price.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n"),
         Content::Location { latitude, longitude, name, address } => {
             let place: Vec<String> = [filled(name), filled(address)].into_iter().flatten().collect();
             if place.is_empty() { format!("{latitude}, {longitude}") } else { place.join("\n") }
@@ -285,7 +286,15 @@ pub fn delivery_label(status: Delivery) -> String {
     }
 }
 
-pub fn pango_markup(text: &str, mentions: &[Mention]) -> String {
+pub fn has_spoilers(text: &str) -> bool {
+    text.contains("||") || markup::spans(text, &[]).iter().any(|span| span.spoiler)
+}
+
+pub fn strip_spoilers(text: &str) -> String {
+    text.replace("||", "")
+}
+
+pub fn pango_markup(text: &str, mentions: &[Mention], revealed: bool) -> String {
     let mut markup = String::new();
     for span in markup::spans(text, mentions) {
         let mut piece = glib::markup_escape_text(&span.text).to_string();
@@ -303,6 +312,9 @@ pub fn pango_markup(text: &str, mentions: &[Mention]) -> String {
         }
         if span.quote {
             piece = format!("<span alpha=\"70%\">{piece}</span>");
+        }
+        if span.spoiler && !revealed {
+            piece = format!("<span alpha=\"0%\">{piece}</span>");
         }
         if let Some(link) = &span.link {
             let href = glib::markup_escape_text(link);

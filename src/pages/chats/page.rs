@@ -167,6 +167,19 @@ mod imp {
                 crate::pages::new_chat::join_by_link(page, None);
             });
             klass.install_action("chats.broadcast", None, |page, _, _| crate::actions::broadcast(page.upcast_ref()));
+            klass.install_action("chats.mark-all-read", None, |page, _, _| page.mark_all_read());
+            klass.install_action("chats.sort", Some(glib::VariantTy::STRING), |page, _, value| {
+                let Some(kind) = value.and_then(|value| value.get::<String>()) else {
+                    return;
+                };
+                let sort = match kind.as_str() {
+                    "oldest" => whatsapp::extras::ChatSort::Oldest,
+                    "alphabetical" => whatsapp::extras::ChatSort::Alphabetical,
+                    _ => whatsapp::extras::ChatSort::Newest,
+                };
+                page.whatsapp().update_extras(|settings| settings.chat_sort = sort);
+            });
+            klass.install_action("chats.archive-all", None, |page, _, _| page.archive_all());
             klass.install_action("chats.archive", Some(glib::VariantTy::STRING), |page, _, value| {
                 page.toggle(value, |chat| Command::SetArchived(chat.id(), !chat.chat().archived));
             });
@@ -402,9 +415,11 @@ impl ChatsPage {
             move |item| page.shows(item.downcast_ref::<ChatObject>().expect("chat list holds chats"))
         ));
         let sorter = gtk::CustomSorter::new(|first, second| {
-            let plus = ConversationsApplication::instance().whatsapp().extras();
+            let client = ConversationsApplication::instance().whatsapp();
+            let plus = client.extras();
             let settings = plus.settings();
-            let open = ConversationsApplication::instance().whatsapp().open_chat();
+            let open = client.open_chat();
+            let order = client.chat_sort();
             let key = |item: &glib::Object| {
                 let object = item.downcast_ref::<ChatObject>().expect("chat list holds chats");
                 let draft = open.as_deref() != Some(object.id().as_str()) && !object.draft().trim().is_empty();
@@ -412,7 +427,24 @@ impl ChatsPage {
                 let pinned = chat.pinned || settings.is_locally_pinned(&chat.id);
                 (pinned, if pinned { chat.pinned_at } else { 0 }, draft, chat.last_activity)
             };
-            key(second).cmp(&key(first)).into()
+            let a = key(first);
+            let b = key(second);
+            match order {
+                whatsapp::extras::ChatSort::Newest => b.cmp(&a),
+                whatsapp::extras::ChatSort::Oldest => a.cmp(&b),
+                whatsapp::extras::ChatSort::Alphabetical => {
+                    if a.0 != b.0 {
+                        return b.0.cmp(&a.0).into();
+                    }
+                    let name = |item: &glib::Object| {
+                        item.downcast_ref::<ChatObject>()
+                            .map(|chat| chat.name().to_lowercase())
+                            .unwrap_or_default()
+                    };
+                    name(first).cmp(&name(second)).into()
+                }
+            }
+            .into()
         });
         let filtered = gtk::FilterListModel::new(Some(client.chats()), Some(filter.clone()));
         let sorted = gtk::SortListModel::new(Some(filtered), Some(sorter.clone()));
@@ -844,6 +876,34 @@ impl ChatsPage {
         let client = self.whatsapp();
         if let Some(chat) = value.and_then(|value| value.get::<String>()).and_then(|id| client.chat(&id)) {
             client.send(command(&chat));
+        }
+    }
+
+    fn all_chats(&self) -> Vec<ChatObject> {
+        let client = self.whatsapp();
+        let store = client.chats();
+        (0..store.n_items())
+            .filter_map(|index| store.item(index).and_downcast::<ChatObject>())
+            .collect()
+    }
+
+    fn mark_all_read(&self) {
+        let client = self.whatsapp();
+        for chat in self.all_chats() {
+            if chat.chat().looks_unread() {
+                client.mark_read(&chat.id());
+            }
+        }
+    }
+
+    fn archive_all(&self) {
+        if !matches!(&*self.imp().view.borrow(), ChatsView::Inbox) {
+            return;
+        }
+        for chat in self.all_chats() {
+            if !chat.chat().archived && self.shows(&chat) {
+                self.whatsapp().send(Command::SetArchived(chat.id(), true));
+            }
         }
     }
 

@@ -5,7 +5,7 @@ use gtk::glib;
 use whatsapp::backend::Command;
 
 use crate::application::ConversationsApplication;
-use crate::integrations::LinkState;
+use crate::integrations::{LinkState, WhatsApp};
 
 const DEFAULT_TIMERS: [u32; 4] = [0, 24 * 60 * 60, 7 * 24 * 60 * 60, 90 * 24 * 60 * 60];
 
@@ -35,6 +35,8 @@ mod imp {
         pub typing_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub map_previews_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub preview_links_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub ghost_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
@@ -256,6 +258,11 @@ mod imp {
         }
 
         #[template_callback]
+        fn on_kept_activated(&self) {
+            crate::pages::preferences::lists::kept(&self.obj());
+        }
+
+        #[template_callback]
         fn on_blocked_activated(&self) {
             crate::pages::preferences::lists::blocked(&self.obj());
         }
@@ -283,6 +290,35 @@ mod imp {
             bind("send-read-receipts", &self.receipts_row);
             bind("send-typing", &self.typing_row);
             bind("map-previews", &self.map_previews_row);
+            let client = whatsapp();
+            self.preview_links_row.set_active(!client.link_previews_disabled());
+            self.preview_links_row.connect_active_notify(glib::clone!(
+                #[weak(rename_to = dialog)]
+                self,
+                move |row| {
+                    if dialog.syncing.get() {
+                        return;
+                    }
+                    whatsapp().set_link_previews_disabled(!row.is_active());
+                }
+            ));
+            let handler = client.connect_closure(
+                "link-previews-disabled",
+                false,
+                glib::closure_local!(
+                    #[weak(rename_to = dialog)]
+                    self,
+                    move |_: WhatsApp| {
+                        let disabled = whatsapp().link_previews_disabled();
+                        if dialog.preview_links_row.is_active() == disabled {
+                            dialog.syncing.set(true);
+                            dialog.preview_links_row.set_active(!disabled);
+                            dialog.syncing.set(false);
+                        }
+                    }
+                ),
+            );
+            self.handlers.borrow_mut().push(handler);
             self.giphy_row.set_text(&settings.string("giphy-key"));
             bind("alert-deleted", &self.alert_deleted_row);
             bind("keep-chats-archived", &self.keep_archived_row);

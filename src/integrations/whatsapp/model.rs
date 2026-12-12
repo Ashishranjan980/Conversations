@@ -773,6 +773,19 @@ pub enum Content {
         #[serde(default)]
         responses: Vec<EventResponse>,
     },
+    Product {
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        price: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        items: Option<u32>,
+    },
     GroupInvite {
         group: String,
         name: String,
@@ -984,6 +997,8 @@ pub struct PollDraft {
     pub question: String,
     pub options: Vec<String>,
     pub multiple: bool,
+    pub quiz: bool,
+    pub correct: Option<usize>,
 }
 
 impl Default for PollDraft {
@@ -992,6 +1007,8 @@ impl Default for PollDraft {
             question: String::new(),
             options: vec![String::new(); 2],
             multiple: true,
+            quiz: false,
+            correct: None,
         }
     }
 }
@@ -1022,11 +1039,19 @@ impl PollDraft {
             question,
             options,
             multiple: self.multiple,
+            quiz: self.quiz,
+            correct: self.correct,
         })
     }
 
     pub fn selectable(&self) -> usize {
-        if self.multiple { self.options.len() } else { 1 }
+        if self.quiz {
+            1
+        } else if self.multiple {
+            self.options.len()
+        } else {
+            1
+        }
     }
 }
 
@@ -1335,6 +1360,8 @@ impl Content {
             Self::GroupNotice { event, .. } => event.summary().to_owned(),
             Self::Event { name, .. } => format!("Event: {name}"),
             Self::GroupInvite { name, .. } => format!("Group invite: {name}"),
+            Self::Product { title, items: Some(items), .. } => format!("Order: {title} ({items} items)"),
+            Self::Product { title, .. } => format!("Product: {title}"),
             Self::Unsupported { what } if what.starts_with("Waiting for this message") => {
                 "Waiting for this message".to_owned()
             }
@@ -3049,6 +3076,8 @@ mod tests {
             question: " Lunch? ".into(),
             options: vec![" Pizza ".into(), "Pasta".into()],
             multiple: false,
+            quiz: false,
+            correct: None,
         };
         let valid = draft.validated().unwrap();
         assert_eq!(valid.question, "Lunch?");

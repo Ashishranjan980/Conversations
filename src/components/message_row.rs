@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
@@ -151,6 +152,8 @@ mod imp {
         #[template_child]
         pub edited_label: TemplateChild<gtk::Label>,
         #[template_child]
+        pub kept_label: TemplateChild<gtk::Label>,
+        #[template_child]
         pub time_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub status_icon: TemplateChild<gtk::Image>,
@@ -174,6 +177,7 @@ mod imp {
         pub link_site: TemplateChild<gtk::Label>,
         pub message: RefCell<Option<(MessageObject, glib::SignalHandlerId)>>,
         pub revealed: Cell<bool>,
+        pub spoiler_revealer: RefCell<Option<gtk::Button>>,
         pub shown: RefCell<Option<std::path::PathBuf>>,
         pub menu: RefCell<Option<gtk::PopoverMenu>>,
     }
@@ -573,6 +577,7 @@ impl MessageRow {
         imp.time_label.set_label(&summary::clock_time(message.timestamp));
         imp.media_time_label.set_label(&summary::clock_time(message.timestamp));
         imp.edited_label.set_visible(message.edited);
+        imp.kept_label.set_visible(ConversationsApplication::instance().whatsapp().is_kept(&message.chat, &message.id));
         let delivery = summary::shown_delivery(
             message.status,
             whatsapp::model::ChatKind::from_id(&message.chat) == whatsapp::model::ChatKind::Direct,
@@ -601,6 +606,7 @@ impl MessageRow {
 
     fn show_content(&self, object: &MessageObject, message: &Message) {
         let imp = self.imp();
+        let obj = self.clone();
         imp.media_overlay.set_visible(false);
         imp.album_grid.set_visible(false);
         imp.document_preview.set_visible(false);
@@ -636,7 +642,14 @@ impl MessageRow {
             })
             .collect();
         imp.read_more_button.set_visible(false);
+        imp.body_label.set_use_markup(true);
         let expanded = EXPANDED.with(|expanded| expanded.borrow().contains(&message.id));
+        imp.body_label.set_label("");
+        imp.body_label.set_use_markup(false);
+        if let Some(revealer) = imp.spoiler_revealer.borrow_mut().take() {
+            revealer.unparent();
+        }
+        let spoiler_text = Rc::new(RefCell::new(String::new()));
         let body = |text: &str| {
             const READ_MORE_AFTER: usize = 700;
             let shortened;
@@ -650,13 +663,28 @@ impl MessageRow {
                 text
             };
             imp.body_label.set_visible(!text.is_empty());
-            if summary::is_big_emoji(text) {
-                imp.body_label.add_css_class("title-1");
-                imp.body_label.set_label(text);
-                imp.body_label.set_use_markup(false);
-            } else {
-                imp.body_label.set_use_markup(true);
-                imp.body_label.set_label(&summary::pango_markup(text, &mentions));
+            *spoiler_text.borrow_mut() = text.to_owned();
+            super::body_label::set(&imp.body_label, text, &mentions, imp.revealed.get());
+            if super::body_label::has_markers(text) && !imp.revealed.get() {
+                let revealer = gtk::Button::new();
+                revealer.add_css_class("flat");
+                revealer.add_css_class("spoiler-reveal");
+                revealer.set_label(&gettext("Reveal"));
+                revealer.set_halign(gtk::Align::Start);
+                let text = spoiler_text.clone();
+                revealer.connect_clicked(glib::clone!(
+                    #[weak]
+                    obj,
+                    move |_| {
+                        obj.imp().revealed.set(true);
+                        let text = text.borrow().clone();
+                        if !text.is_empty() {
+                            super::body_label::reveal(&obj.imp().body_label, &text, &[]);
+                        }
+                    }
+                ));
+                imp.bubble.append(&revealer);
+                imp.spoiler_revealer.borrow_mut().replace(revealer);
             }
         };
         let plain = |text: String| {
@@ -790,24 +818,33 @@ impl MessageRow {
                 imp.body_label.set_visible(false);
                 self.show_poll(message, question, options, state);
             }
-            Content::Event { name, description, start, end, place, join_link, canceled, call, responses } => {
-                imp.body_label.set_visible(false);
-                self.show_event(
-                    message,
-                    name,
-                    description.as_deref(),
-                    *start,
-                    *end,
-                    place.as_deref(),
-                    join_link.as_deref(),
-                    *canceled,
-                    *call,
-                    responses,
-                );
+            Content::Event { .. } => {
+                if let Content::Event { name, description, start, end, place, join_link, canceled, call, responses } = &message.content {
+                    imp.body_label.set_visible(false);
+                    self.show_event(
+                        message,
+                        name,
+                        description.as_deref(),
+                        *start,
+                        *end,
+                        place.as_deref(),
+                        join_link.as_deref(),
+                        *canceled,
+                        *call,
+                        responses,
+                    );
+                }
             }
             Content::GroupInvite { name, code, caption, .. } => {
                 imp.body_label.set_visible(false);
                 self.show_invite(name, code, caption.as_deref());
+            }
+            Content::Product { title, description, price, url, body: text, items } => {
+                self.show_product(&message, title, description.as_deref(), price.as_deref(), url.as_deref(), *items);
+                match text {
+                    Some(text) => body(text),
+                    None => imp.body_label.set_visible(false),
+                }
             }
             Content::StickerPack { name, publisher, count, caption } => {
                 let details = if publisher.is_empty() {
@@ -1431,6 +1468,16 @@ impl MessageRow {
             note.add_css_class("error");
             note.set_xalign(0.0);
             card.append(&note);
+        } else if message.from_me {
+            let cancel = gtk::Button::with_label(&gettext("Cancel Event"));
+            cancel.add_css_class("flat");
+            cancel.add_css_class("card-action");
+            cancel.set_halign(gtk::Align::Start);
+            let (chat, id) = (message.chat.clone(), message.id.clone());
+            cancel.connect_clicked(move |_| {
+                ConversationsApplication::instance().whatsapp().cancel_event(&chat, &id);
+            });
+            card.append(&cancel);
         }
         if let Some(start) = start.filter(|start| *start > 0) {
             let mut when = summary::day_and_time(start);
@@ -1454,6 +1501,29 @@ impl MessageRow {
             let join = gtk::LinkButton::with_label(link, &gettext("Join Call"));
             join.set_halign(gtk::Align::Start);
             card.append(&join);
+        }
+        if let Some(start) = start.filter(|start| *start > 0).filter(|_| !canceled) {
+            if let Some(path) = write_event_file(name, description, start, end, place) {
+                card.append(&action_separator());
+                let add = gtk::Button::with_label(&gettext("Add to Calendar"));
+                add.add_css_class("flat");
+                add.add_css_class("card-action");
+                centre(&add);
+                add.set_margin_bottom(ACTION_GAP);
+                add.connect_clicked(move |button| {
+                    let file = gio::File::for_path(&path);
+                    gtk::FileLauncher::new(Some(&file)).launch(
+                        button.root().and_downcast_ref::<gtk::Window>(),
+                        gio::Cancellable::NONE,
+                        |result| {
+                            if let Err(error) = result {
+                                log::warn!("could not open the calendar file: {error}");
+                            }
+                        },
+                    );
+                });
+                card.append(&add);
+            }
         }
         let going: u32 = responses
             .iter()
@@ -1503,6 +1573,71 @@ impl MessageRow {
             answers.append(&button);
         }
         card.append(&answers);
+    }
+
+    fn show_product(&self, message: &Message, title: &str, description: Option<&str>, price: Option<&str>, url: Option<&str>, items: Option<u32>) {
+        let card = self.clear_card();
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        if let Some(picture) = message.thumbnail.as_deref().and_then(images::thumbnail) {
+            let image = gtk::Picture::for_paintable(&picture);
+            image.set_content_fit(gtk::ContentFit::Cover);
+            image.set_size_request(64, 64);
+            image.set_valign(gtk::Align::Center);
+            image.set_overflow(gtk::Overflow::Hidden);
+            image.add_css_class("media");
+            header.append(&image);
+        } else {
+            let icon = gtk::Image::from_icon_name("package-x-generic-symbolic");
+            icon.set_pixel_size(32);
+            icon.add_css_class("accent");
+            icon.set_valign(gtk::Align::Center);
+            header.append(&icon);
+        }
+        let texts = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        texts.set_valign(gtk::Align::Center);
+        texts.set_hexpand(true);
+        let heading = gtk::Label::new(Some(title));
+        heading.add_css_class("heading");
+        heading.set_xalign(0.0);
+        heading.set_wrap(true);
+        texts.append(&heading);
+        if let Some(items) = items {
+            let count = gtk::Label::new(Some(&gettextrs::ngettext("{} item", "{} items", items).replace("{}", &items.to_string())));
+            count.add_css_class("caption");
+            count.add_css_class("dimmed");
+            count.set_xalign(0.0);
+            texts.append(&count);
+        }
+        if let Some(price) = price {
+            let amount = gtk::Label::new(Some(price));
+            amount.add_css_class("numeric");
+            amount.set_xalign(0.0);
+            texts.append(&amount);
+        }
+        header.append(&texts);
+        card.append(&header);
+        if let Some(description) = description {
+            let text = gtk::Label::new(Some(description));
+            text.add_css_class("dimmed");
+            text.set_xalign(0.0);
+            text.set_wrap(true);
+            text.set_lines(3);
+            text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            card.append(&text);
+        }
+        if let Some(url) = url {
+            card.append(&action_separator());
+            let view = gtk::Button::with_label(&gettext("View Product"));
+            view.add_css_class("flat");
+            view.add_css_class("card-action");
+            centre(&view);
+            view.set_margin_bottom(ACTION_GAP);
+            let url = if url.contains("://") { url.to_owned() } else { format!("https://{url}") };
+            view.connect_clicked(move |button| {
+                gtk::UriLauncher::new(&url).launch(button.root().and_downcast_ref::<gtk::Window>(), gio::Cancellable::NONE, |_| {});
+            });
+            card.append(&view);
+        }
     }
 
     fn show_invite(&self, name: &str, code: &str, caption: Option<&str>) {
@@ -2058,6 +2193,8 @@ impl MessageRow {
             add(&section, &if starred { gettext("Uns_tar") } else { gettext("S_tar") }, "conversation.star");
             let pinned = client.pins(&message.chat).iter().any(|pin| pin.id == message.id);
             add(&section, &if pinned { gettext("Un_pin") } else { gettext("_Pin") }, "conversation.pin");
+            let kept = client.is_kept(&message.chat, &message.id);
+            add(&section, &if kept { gettext("Un_keep in Chat") } else { gettext("_Keep in Chat") }, "conversation.keep");
             if message.from_me {
                 add(&section, &gettext("_Info"), "conversation.message-info");
             }
@@ -2166,4 +2303,53 @@ fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
     } else {
         widget.remove_css_class(class);
     }
+}
+
+fn ics_text(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace(';', "\\;")
+        .replace(',', "\\,")
+        .replace('\n', "\\n")
+}
+
+fn ics_stamp(seconds: i64) -> String {
+    let stamp = jiff::Timestamp::from_second(seconds)
+        .unwrap_or_else(|_| jiff::Timestamp::now())
+        .to_zoned(jiff::tz::TimeZone::UTC);
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        stamp.year(),
+        stamp.month(),
+        stamp.day(),
+        stamp.hour(),
+        stamp.minute(),
+        stamp.second()
+    )
+}
+
+fn write_event_file(name: &str, description: Option<&str>, start: i64, end: Option<i64>, place: Option<&str>) -> Option<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join("conversations-calendar");
+    std::fs::create_dir_all(&dir).ok()?;
+    let uid = format!("{}-{}@conversations", start, start ^ name.len() as i64);
+    let mut lines = vec![
+        "BEGIN:VCALENDAR".to_owned(),
+        "VERSION:2.0".to_owned(),
+        "PRODID:-//Conversations//EN".to_owned(),
+        "BEGIN:VEVENT".to_owned(),
+        format!("UID:{uid}"),
+        format!("DTSTAMP:{}", ics_stamp(whatsapp::util::now())),
+        format!("DTSTART:{}", ics_stamp(start)),
+        format!("DTEND:{}", ics_stamp(end.filter(|end| *end > start).unwrap_or(start + 3600))),
+        format!("SUMMARY:{}", ics_text(name)),
+    ];
+    if let Some(description) = description {
+        lines.push(format!("DESCRIPTION:{}", ics_text(description)));
+    }
+    if let Some(place) = place {
+        lines.push(format!("LOCATION:{}", ics_text(place)));
+    }
+    lines.extend(["END:VEVENT".to_owned(), "END:VCALENDAR".to_owned()]);
+    let path = dir.join(format!("{uid}.ics"));
+    std::fs::write(&path, lines.join("\r\n") + "\r\n").ok()?;
+    Some(path)
 }

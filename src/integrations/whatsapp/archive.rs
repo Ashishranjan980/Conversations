@@ -17,6 +17,7 @@ mod encryption;
 pub use encryption::{archive_key_identity, copy_archive_key, forget_archive_key};
 mod favorites;
 pub use favorites::Favorite;
+mod kept;
 mod labels;
 pub use labels::{DEFAULT_COLOR, LABEL_LIMIT, NAME_LIMIT};
 mod pins;
@@ -2623,6 +2624,12 @@ impl Archive {
                 contact.push_name
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn delete_contact(&self, id: &str) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM contacts WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -6565,5 +6572,17 @@ mod media_path_tests {
             ids(archive.media_docs_links(chat, 2).expect("rows")),
             ["link"]
         );
+    }
+
+    #[test]
+    fn kept_ids_round_trip_and_unkeep() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        assert!(!archive.is_kept(chat, "m1").expect("read"));
+        archive.set_kept(chat, "m1", true).expect("keep");
+        assert!(archive.is_kept(chat, "m1").expect("read"));
+        assert_eq!(archive.kept_ids().expect("list"), vec![(chat.to_owned(), "m1".to_owned())]);
+        archive.set_kept(chat, "m1", false).expect("unkeep");
+        assert!(archive.kept_ids().expect("list").is_empty());
     }
 }
